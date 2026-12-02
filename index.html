@@ -424,12 +424,11 @@ input[type=number],input[type=text],select{
     <div id="mainView" class="anim-in">
       <div class="hero">
         <div class="plant-frame">
-          <img id="plantImg" src="/img/1" alt="Fase Pianta">
+          <img id="plantImg" src="/img/1" alt="Fase Pianta" onerror="this.onerror=null;this.src='stage_1.jpg';">
         </div>
         <div class="hero-info">
           <div class="stage-pill" id="stage_badge">Fase 2 di 3</div>
           <div class="stage-name" id="stage_name">Fase vegetativa</div>
-          <div class="stage-sub" id="stage_sub">Altezza tipica: 50&ndash;100 cm</div>
           <div class="stage-days" id="stage_days">Giorno 25 di 75 &bull; Ciclo Autofiorente</div>
           <div class="pbar-head"><span>Avanzamento ciclo</span><span class="pct-badge" id="growth_pct">0%</span></div>
           <div class="pbar-wrap"><div class="pbar-fill" id="growth_bar"></div></div>
@@ -611,15 +610,15 @@ input[type=number],input[type=text],select{
       <!-- TABELLA COMPLETA SENSORI + TASTO CHECK SENSORI -->
       <div class="sec-card">
         <div class="sec-title">Stato e Check Sensori</div>
-        <div class="row"><span class="row-lbl">Sensore Clima Chioma (SHT31-D)</span><span class="row-val" id="s_sht">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Temperatura Foglia (MLX90614)</span><span class="row-val" id="s_mlx">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Luce (BH1750FVI)</span><span class="row-val" id="s_bh">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Temperatura Radici (DS18B20)</span><span class="row-val" id="s_ds">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Umidita Terra (Capacitive v1.2)</span><span class="row-val" id="s_soil">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Contatto Tenda (MC-38 Reed)</span><span class="row-val" id="s_door">--</span></div>
-        <div class="row"><span class="row-lbl">Modulo Dimmer Lampada (GP8403 0-10V)</span><span class="row-val" id="s_dim">--</span></div>
-        <div class="row"><span class="row-lbl">Sensore Consumo / Potenza (INA219 / PZEM)</span><span class="row-val" id="s_pwr">--</span></div>
-        <div class="row"><span class="row-lbl">Calcolo VPD Traspirazione (SHT31+MLX90614)</span><span class="row-val" id="s_vpd">--</span></div>
+        <div class="row"><span class="row-lbl">Sensore Clima Chioma (SHT31-D)</span><span class="row-val wait" id="s_sht">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Temperatura Foglia (MLX90614)</span><span class="row-val wait" id="s_mlx">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Luce (BH1750FVI)</span><span class="row-val wait" id="s_bh">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Temperatura Radici (DS18B20)</span><span class="row-val wait" id="s_ds">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Umidita Terra (Capacitive v1.2)</span><span class="row-val wait" id="s_soil">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Contatto Tenda (MC-38 Reed)</span><span class="row-val ok" id="s_door">Collegato</span></div>
+        <div class="row"><span class="row-lbl">Modulo Dimmer Lampada (GP8403 0-10V)</span><span class="row-val wait" id="s_dim">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Sensore Consumo / Potenza (INA219 / PZEM)</span><span class="row-val wait" id="s_pwr">Non collegato</span></div>
+        <div class="row"><span class="row-lbl">Calcolo VPD Traspirazione (SHT31+MLX90614)</span><span class="row-val wait" id="s_vpd">Non collegato</span></div>
         <button class="btn-full btn-primary" onclick="runSensorCheck()">Esegui Check Sensori Ora</button>
       </div>
 
@@ -850,7 +849,6 @@ let mqttClient = null;
 let wizardAutoShown = false;
 
 const stageTitles = ["Fase della piantina", "Fase vegetativa", "Fase di fioritura"];
-const stageSubs   = ["Altezza tipica: fino a 30 cm", "Altezza tipica: 50\u2013100 cm", "Pu\u00F2 raddoppiare le dimensioni"];
 
 function showMasterList(){
   document.getElementById('masterListScreen').classList.remove('hidden');
@@ -1154,7 +1152,6 @@ function renderUnitData(d){
 
   document.getElementById('stage_badge').textContent = "Fase " + (st + 1) + " di 3";
   document.getElementById('stage_name').textContent  = stageTitles[st];
-  document.getElementById('stage_sub').textContent   = stageSubs[st];
   document.getElementById('stage_days').textContent  = "Giorno " + d.day + " di " + d.total_days + " \u2022 Autofiorente";
   animatePct('growth_pct', d.growth_pct, "%", 'growth_bar');
 
@@ -1303,12 +1300,46 @@ function addUnit(){
 
 function sendCmd(kvString, targetUnit){
   const u = targetUnit || units[activeIdx];
+  // Aggiornamento ottimistico immediato dell'interfaccia (anche da remoto)
+  if(u.data){
+    kvString.split('&').forEach(pair => {
+      const [k, v] = pair.split('=');
+      if(k === 'day'){
+        const dVal = Math.max(1, Math.min(250, parseInt(v, 10) || 1));
+        u.data.day = dVal;
+        const d0 = u.data.d0 || 14;
+        const d1 = u.data.d1 || 21;
+        u.data.stage = (dVal <= d0) ? 0 : ((dVal <= d0 + d1) ? 1 : 2);
+        u.data.growth_pct = Math.max(1, Math.min(100, Math.floor((dVal * 100) / Math.max(1, u.data.total_days || 75))));
+      } else if(k === 'qEn'){
+        u.data.q_en = parseInt(v, 10);
+      } else if(k === 'qStart'){
+        u.data.q_start = parseInt(v, 10);
+      } else if(k === 'qEnd'){
+        u.data.q_end = parseInt(v, 10);
+      } else if(k === 'qFan'){
+        u.data.q_fan = parseInt(v, 10);
+      } else if(k === 'kwhPrice'){
+        u.data.kwh_price = parseFloat(v) || 0;
+      } else if(k === 'autoMode'){
+        u.data.auto_mode = parseInt(v, 10);
+      } else if(k === 'light'){
+        u.data.dimmer_target = parseInt(v, 10);
+        u.data.dimmer_active = parseInt(v, 10);
+      } else if(k === 'fani'){
+        u.data.fan_int = parseInt(v, 10);
+      } else if(k === 'fane'){
+        u.data.fan_ext = parseInt(v, 10);
+      }
+    });
+    if(u.id === units[activeIdx].id) renderUnitData(u.data);
+  }
   if(mqttClient && mqttClient.connected){
     const tHash = getTopicHash(u.id);
     const enc = encryptStealth(kvString, u.key);
     mqttClient.publish("sh/v2/" + tHash + "/c", enc);
   }
-  if(u.id === units[0].id && window.location.protocol.startsWith('http')){
+  if(u.id === units[0].id && window.location.protocol.startsWith('http') && !window.location.hostname.includes('github.io')){
     fetch('/set?' + kvString, {method:'POST'}).then(()=>pullLocalFallback()).catch(()=>{});
   }
 }
