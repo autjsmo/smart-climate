@@ -474,7 +474,7 @@ function selectUnit(idx){
 
 function updateFriendLink(){
   const u = units[activeIdx];
-  const base = "https://htmlpreview.github.io/?https://gist.githubusercontent.com/autjsmo/e48f81cf44ca6d33fb0b105074a871ba/raw/smart-climate.html";
+  const base = "https://autjsmo.github.io/smart-climate/";
   const link = ${base}#unit= + encodeURIComponent(u.id) + &key= + encodeURIComponent(u.key);
   const el = document.getElementById('friendLinkBox');
   if(el) el.textContent = link;
