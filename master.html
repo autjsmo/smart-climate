@@ -152,15 +152,41 @@ body{
 }
 .pct-badge.pop{transform:scale(1.14);background:#DBEAFE;}
 .pbar-wrap{
-  width:100%;height:12px;background:#EEF4FB;border-radius:999px;
-  overflow:hidden;border:1px solid var(--blue-border);position:relative;
+  width:100%;height:14px;background:#E8F1FC;border-radius:999px;
+  overflow:visible;border:1.5px solid var(--blue-border);position:relative;
+  padding:2px;
+}
+.pbar-wrap::before{
+  content:"";position:absolute;inset:0;border-radius:999px;
+  background:repeating-linear-gradient(-45deg,rgba(29,78,216,0.06) 0 8px,transparent 8px 16px);
+  background-size:22.6px 100%;
+  animation:trackFlow 1.2s linear infinite;
+  pointer-events:none;
+}
+@keyframes trackFlow{
+  from{background-position:0 0;}
+  to{background-position:22.6px 0;}
 }
 .pbar-fill{
-  height:100%;width:0%;border-radius:999px;
+  height:100%;width:0%;min-width:22px;border-radius:999px;
+  position:relative;z-index:1;
   background:linear-gradient(90deg,#1E40AF 0%,#2563EB 45%,#60A5FA 55%,#1D4ED8 100%);
   background-size:220% 100%;
-  animation:pctShimmer 2.4s linear infinite;
+  box-shadow:0 0 10px rgba(37,99,235,0.45);
+  animation:pctShimmer 2.2s linear infinite;
   transition:width 0.9s cubic-bezier(0.22,1,0.36,1);
+}
+.pbar-fill::after{
+  content:"";position:absolute;right:2px;top:50%;
+  width:6px;height:6px;border-radius:50%;
+  background:#FFFFFF;
+  transform:translateY(-50%);
+  box-shadow:0 0 0 3px rgba(96,165,250,0.6),0 0 8px #FFFFFF;
+  animation:tipBeacon 1.4s ease-in-out infinite;
+}
+@keyframes tipBeacon{
+  0%,100%{transform:translateY(-50%) scale(0.9);box-shadow:0 0 0 2px rgba(96,165,250,0.4),0 0 6px #FFFFFF;}
+  50%{transform:translateY(-50%) scale(1.25);box-shadow:0 0 0 5px rgba(59,130,246,0.55),0 0 12px #FFFFFF;}
 }
 @keyframes pctShimmer{
   0%{background-position:200% 0;}
