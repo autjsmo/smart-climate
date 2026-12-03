@@ -1,4 +1,823 @@
-<!DOCTYPE html>
+ude <WiFiUdp.h>
+#include <ArduinoOTA.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <PubSubClient.h>
+#include <mbedtls/md.h>
+#include <Wire.h>
+#include <time.h>
+#include <math.h>
+#include "plants_img.h"
+
+// Nome camuffato sul router di casa e in modalita configurazione (Zero riferimenti a Growbox)
+const char* host = "Tado-Smart-Node";
+const char* ap_ssid = "SmartHome-Setup";
+
+// Configurazione Cloud Criptato (Zero porte da aprire sul router)
+const char* mqtt_broker = "broker.emqx.io";
+const int   mqtt_port   = 1883;
+String boxId     = "BOX-01";
+String boxName   = "Unita 01";
+String secretKey = "CLIMA-2026-KEY01";
+String masterPin = "2026";
+String userPin   = "1234";
+int maxPinTries  = 3;
+String accessLog = "";
+
+WiFiClient espNetClient;
+PubSubClient mqttClient(espNetClient);
+unsigned long lastMqttReconnect = 0;
+unsigned long lastMqttPublish   = 0;
+bool cloudConnected = false;
+String topicTelemetry = "";
+String topicCommand   = "";
+
+// --- MAPPATURA PIEDINI ESP32 ---
+#define LED_PIN        2
+#define DOOR_PIN       13   // Contatto magnetico tenda (3 pin in ALTO a sx)
+#define DOOR_GND_PIN   12   // GND dedicato al magnete (4 pin in ALTO a sx)
+#define I2C_SDA_PIN    21   // Dati 1 (SDA) - Cavo Cat6 Alto (Coppia Arancio)
+#define I2C_SCL_PIN    22   // Dati 2 (SCL) - Cavo Cat6 Alto (Coppia Arancio)
+#define ROOT_TEMP_PIN  4    // Sensore Temperatura Radici (DS18B20) - Cavo Cat6 Basso (Bianco/Arancio)
+#define SOIL_ADC_PIN   32   // Sensore Umidita Terra (Capacitive v1.2) - Cavo Cat6 Basso (Arancio)
+#define DIMMER_PWM_PIN 25   // Dimmer Lampada LED (GP8403 / PWM) - Cavo Cat6 Alto (Coppia Blu)
+#define FAN_INT_PIN    26   // Velocita Ventole Interne - Cavo Cat6 Basso (Coppia Blu)
+#define FAN_EXT_PIN    27   // Velocita Estrattore Aria
+
+WebServer server(80);
+DNSServer dnsServer;
+Preferences prefs;
+
+bool apMode = false;
+String savedSSID = "";
+String savedPASS = "";
+unsigned long lastBlink = 0;
+unsigned long lastSensorRead = 0;
+unsigned long lastEnergyTick = 0;
+
+// --- STATO SENSORI E ATTUATORI ---
+bool canopyConnected = false;
+float canopyTemp = 0.0;
+float canopyHum = 0.0;
+
+bool leafConnected = false;
+float leafTemp = 0.0;
+
+bool lightConnected = false;
+float lightLux = 0.0;
+
+bool rootConnected = false;
+float rootTemp = 0.0;
+
+bool soilConnected = false;
+int soilPct = 0;
+
+float currentVpd = 0.0;
+bool vpdAvailable = false;
+
+bool dimmerConnected = false;
+
+// Sensore Potenza / Wattmetro (INA219 / PZEM-004T)
+bool powerConnected = false;
+int wattNow      = 0;
+int wattLamp     = 0;
+int wattFans     = 0;
+float todayWh    = 0.0;
+float totalKwh   = 0.0;
+float kwhPrice   = 0.25;
+int maxLampWatts = 150;
+
+// --- LOGICA AUTOMATICA AUTOFIORENTE (75 GIORNI: 14 + 21 + 40) ---
+int growStage = 1;       // 0 = Piantina, 1 = Vegetativa, 2 = Fioritura
+int growDay = 25;
+int daysStage0 = 14;     // Giorni Fase 1 Autofiorente (Piantina)
+int daysStage1 = 21;     // Giorni Fase 2 Autofiorente (Vegetativa)
+int daysStage2 = 40;     // Giorni Fase 3 Autofiorente (Fioritura)
+int totalDays = 75;
+
+bool setupDone = false;  // Se false, mostra il Setup Guidato obbligatorio (senza tasto Chiudi)
+bool autoMode = true;
+bool quietOverride = false;
+unsigned long quietUntilMs = 0;
+
+// Anti-Blackout: salvataggio automatico orario Unix (Epoch) in Flash NVS
+uint32_t cycleStartEpoch = 0;
+uint32_t lastSavedEpoch  = 0;
+int      powerOutageMin  = 0;
+unsigned long lastEpochSyncMs = 0;
+
+// Fascia oraria silenziosa automatica (Camera da letto)
+bool quietSchedEn = true;
+int quietStartH = 22;    // Inizio modalita silenziosa (22:00)
+int quietEndH   = 8;     // Fine modalita silenziosa (08:00)
+int quietMaxFan = 30;    // Limite max ventole/aspiratore di notte (in Impostazioni Avanzate)
+bool inQuietWindow = false;
+
+int lightOnHour = 6;
+int lightOffHour = 24;   // Ciclo Autofiorente 18/6 automatico (06:00 - 24:00)
+bool dimOnOpen = true;
+
+int manualLightPct = 80;
+int manualFanIntPct = 40;
+int manualFanExtPct = 45;
+
+int activeLightPct = 80;
+int activeFanIntPct = 40;
+int activeFanExtPct = 45;
+
+String formatUptime(unsigned long sec) {
+  unsigned long h = sec / 3600;
+  unsigned long m = (sec % 3600) / 60;
+  unsigned long s = sec % 60;
+  if (h > 0) return String(h) + "h " + String(m) + "m";
+  if (m > 0) return String(m) + "m " + String(s) + "s";
+  return String(s) + "s";
+}
+
+String getCurrentTimeStr(int &outHour) {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 10)) {
+    outHour = timeinfo.tm_hour;
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+    return String(buf);
+  }
+  outHour = 12;
+  return String("--:--");
+}
+
+bool isHourInWindow(int curH, int startH, int endH) {
+  if (startH == endH) return false;
+  int eH = (endH >= 24) ? 0 : endH;
+  if (startH < eH) return (curH >= startH && curH < eH);
+  return (curH >= startH || curH < eH);
+}
+
+bool isLightScheduleOn(int curHour) {
+  if (lightOnHour == lightOffHour) return true;
+  return isHourInWindow(curHour, lightOnHour, lightOffHour);
+}
+
+bool isTentClosed() {
+  return digitalRead(DOOR_PIN) == LOW;
+}
+
+bool i2cDevicePresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+void readCanopySensor() {
+  uint8_t addr = 0;
+  if (i2cDevicePresent(0x44)) addr = 0x44;
+  else if (i2cDevicePresent(0x45)) addr = 0x45;
+  if (addr == 0) { canopyConnected = false; return; }
+  Wire.beginTransmission(addr);
+  Wire.write(0x24); Wire.write(0x00);
+  if (Wire.endTransmission() != 0) { canopyConnected = false; return; }
+  delay(15);
+  if (Wire.requestFrom(addr, (uint8_t)6) == 6) {
+    uint16_t tRaw = (Wire.read() << 8) | Wire.read(); Wire.read();
+    uint16_t hRaw = (Wire.read() << 8) | Wire.read(); Wire.read();
+    canopyTemp = -45.0f + 175.0f * ((float)tRaw / 65535.0f);
+    canopyHum  = 100.0f * ((float)hRaw / 65535.0f);
+    canopyConnected = true;
+  } else {
+    canopyConnected = false;
+  }
+}
+
+void readLeafSensor() {
+  if (!i2cDevicePresent(0x5A)) { leafConnected = false; return; }
+  Wire.beginTransmission(0x5A);
+  Wire.write(0x07);
+  if (Wire.endTransmission(false) != 0) { leafConnected = false; return; }
+  if (Wire.requestFrom((uint8_t)0x5A, (uint8_t)3) == 3) {
+    uint8_t lsb = Wire.read(); uint8_t msb = Wire.read(); Wire.read();
+    uint16_t raw = (msb << 8) | lsb;
+    float t = ((float)raw * 0.02f) - 273.15f;
+    if (t > -20.0f && t < 80.0f) { leafTemp = t; leafConnected = true; return; }
+  }
+  leafConnected = false;
+}
+
+void readLightSensor() {
+  uint8_t addr = 0;
+  if (i2cDevicePresent(0x23)) addr = 0x23;
+  else if (i2cDevicePresent(0x5C)) addr = 0x5C;
+  if (addr == 0) { lightConnected = false; return; }
+  Wire.beginTransmission(addr);
+  Wire.write(0x10);
+  Wire.endTransmission();
+  delay(10);
+  if (Wire.requestFrom(addr, (uint8_t)2) == 2) {
+    uint16_t raw = (Wire.read() << 8) | Wire.read();
+    lightLux = (float)raw / 1.2f;
+    lightConnected = true;
+  } else {
+    lightConnected = false;
+  }
+}
+
+void readPowerSensor() {
+  // Rilevamento reale sensore potenza I2C (INA219 / INA226 su 0x40 o 0x41)
+  uint8_t addr = 0;
+  if (i2cDevicePresent(0x40)) addr = 0x40;
+  else if (i2cDevicePresent(0x41)) addr = 0x41;
+  if (addr == 0) {
+    powerConnected = false;
+    wattNow = 0;
+    wattLamp = 0;
+    wattFans = 0;
+    return;
+  }
+  Wire.beginTransmission(addr);
+  Wire.write(0x02); // Bus Voltage Register
+  if (Wire.endTransmission() != 0) {
+    powerConnected = false;
+    wattNow = 0;
+    return;
+  }
+  if (Wire.requestFrom(addr, (uint8_t)2) == 2) {
+    uint16_t vRaw = (Wire.read() << 8) | Wire.read();
+    float busV = (float)((vRaw >> 3) * 4) / 1000.0f;
+    if (busV > 0.5f && busV < 40.0f) {
+      powerConnected = true;
+      wattNow = max(1, (int)(busV * 1.5f));
+      wattLamp = (wattNow * 80) / 100;
+      wattFans = wattNow - wattLamp;
+      return;
+    }
+  }
+  powerConnected = false;
+  wattNow = 0;
+  wattLamp = 0;
+  wattFans = 0;
+}
+
+bool oneWireReset(uint8_t pin) {
+  pinMode(pin, OUTPUT); digitalWrite(pin, LOW); delayMicroseconds(480);
+  pinMode(pin, INPUT_PULLUP); delayMicroseconds(70);
+  bool present = (digitalRead(pin) == LOW);
+  delayMicroseconds(410);
+  return present;
+}
+
+void oneWireWriteByte(uint8_t pin, uint8_t data) {
+  for (int i = 0; i < 8; i++) {
+    pinMode(pin, OUTPUT); digitalWrite(pin, LOW);
+    if (data & 1) { delayMicroseconds(6); pinMode(pin, INPUT_PULLUP); delayMicroseconds(64); }
+    else { delayMicroseconds(60); pinMode(pin, INPUT_PULLUP); delayMicroseconds(10); }
+    data >>= 1;
+  }
+}
+
+uint8_t oneWireReadByte(uint8_t pin) {
+  uint8_t data = 0;
+  for (int i = 0; i < 8; i++) {
+    pinMode(pin, OUTPUT); digitalWrite(pin, LOW); delayMicroseconds(6);
+    pinMode(pin, INPUT_PULLUP); delayMicroseconds(9);
+    if (digitalRead(pin)) data |= (1 << i);
+    delayMicroseconds(55);
+  }
+  return data;
+}
+
+void readRootSensor() {
+  static bool conversionStarted = false;
+  if (!oneWireReset(ROOT_TEMP_PIN)) { rootConnected = false; conversionStarted = false; return; }
+  if (!conversionStarted) {
+    oneWireWriteByte(ROOT_TEMP_PIN, 0xCC); oneWireWriteByte(ROOT_TEMP_PIN, 0x44);
+    conversionStarted = true; return;
+  }
+  oneWireWriteByte(ROOT_TEMP_PIN, 0xCC); oneWireWriteByte(ROOT_TEMP_PIN, 0xBE);
+  uint8_t lsb = oneWireReadByte(ROOT_TEMP_PIN); uint8_t msb = oneWireReadByte(ROOT_TEMP_PIN);
+  int16_t raw = (msb << 8) | lsb;
+  float t = (float)raw / 16.0f;
+  if (t > -10.0f && t < 70.0f && t != 85.0f) { rootTemp = t; rootConnected = true; }
+  if (oneWireReset(ROOT_TEMP_PIN)) {
+    oneWireWriteByte(ROOT_TEMP_PIN, 0xCC); oneWireWriteByte(ROOT_TEMP_PIN, 0x44);
+  }
+}
+
+void readSoilSensor() {
+  pinMode(SOIL_ADC_PIN, INPUT_PULLUP); delay(2);
+  int mvUp = analogReadMilliVolts(SOIL_ADC_PIN);
+  pinMode(SOIL_ADC_PIN, INPUT_PULLDOWN); delay(2);
+  int mvDown = analogReadMilliVolts(SOIL_ADC_PIN);
+  if (abs(mvUp - mvDown) > 800 || mvDown < 400 || mvUp > 3100) { soilConnected = false; return; }
+  pinMode(SOIL_ADC_PIN, INPUT); delay(2);
+  int mv = analogReadMilliVolts(SOIL_ADC_PIN);
+  int pct = map(mv, 2800, 1200, 0, 100);
+  soilPct = constrain(pct, 0, 100);
+  soilConnected = true;
+}
+
+void updateVPD() {
+  if (!canopyConnected) { vpdAvailable = false; return; }
+  float tLeaf = leafConnected ? leafTemp : (canopyTemp - 1.5f);
+  float svpLeaf = 0.61078f * expf((17.27f * tLeaf) / (tLeaf + 237.3f));
+  float svpAir  = 0.61078f * expf((17.27f * canopyTemp) / (canopyTemp + 237.3f));
+  float avpAir  = svpAir * (canopyHum / 100.0f);
+  currentVpd = max(0.0f, svpLeaf - avpAir);
+  vpdAvailable = true;
+}
+
+void recalcTotalDays() {
+  totalDays = max(10, daysStage0 + daysStage1 + daysStage2);
+}
+
+// --- PROTEZIONE ANTI-BLACKOUT (MEMORIA FLASH NVS + CALCOLO ORE AL RITORNO RETE) ---
+void syncAntiBlackoutClock() {
+  if (millis() - lastEpochSyncMs < 30000UL) return;
+  lastEpochSyncMs = millis();
+
+  time_t nowEpoch = time(nullptr);
+  if (nowEpoch < 1700000000UL) return; // NTP non ancora sincronizzato
+
+  uint32_t curEp = (uint32_t)nowEpoch;
+
+  // Se non avevamo ancora salvato la data di inizio ciclo, la calcoliamo dal giorno attuale
+  if (cycleStartEpoch < 1700000000UL) {
+    cycleStartEpoch = curEp - (uint32_t)((max(1, growDay) - 1) * 86400UL);
+    prefs.putUInt("startEp", cycleStartEpoch);
+  }
+
+  // Se al riavvio troviamo un gap rispetto all'ultimo salvataggio (> 5 min), registriamo la durata del blackout
+  if (lastSavedEpoch > 1700000000UL && curEp > lastSavedEpoch) {
+    uint32_t diffSec = curEp - lastSavedEpoch;
+    if (diffSec > 300UL && powerOutageMin == 0) {
+      powerOutageMin = (int)(diffSec / 60UL);
+    }
+  }
+
+  // Aggiorna automaticamente il giorno di crescita anche se il blackout e durato giorni interi
+  int calcDay = (int)((curEp - cycleStartEpoch) / 86400UL) + 1;
+  calcDay = constrain(calcDay, 1, 250);
+  if (calcDay != growDay) {
+    growDay = calcDay;
+    prefs.putInt("day", growDay);
+    if (growDay <= daysStage0) growStage = 0;
+    else if (growDay <= (daysStage0 + daysStage1)) growStage = 1;
+    else growStage = 2;
+    prefs.putInt("stage", growStage);
+  }
+
+  lastSavedEpoch = curEp;
+  prefs.putUInt("lastEp", lastSavedEpoch);
+}
+
+void updatePowerMetrics() {
+  if (!powerConnected) {
+    wattNow = 0;
+    wattLamp = 0;
+    wattFans = 0;
+    lastEnergyTick = millis();
+    return;
+  }
+
+  // Integrazione Wh/kWh ogni 60 secondi SOLO se il sensore potenza legge davvero
+  if (millis() - lastEnergyTick >= 60000UL) {
+    unsigned long elapsedMin = (millis() - lastEnergyTick) / 60000UL;
+    lastEnergyTick += elapsedMin * 60000UL;
+    float addedWh = ((float)wattNow * (float)elapsedMin) / 60.0f;
+    todayWh  += addedWh;
+    totalKwh += addedWh / 1000.0f;
+    prefs.putFloat("todayWh", todayWh);
+    prefs.putFloat("totalKwh", totalKwh);
+  }
+}
+
+void updateActuators() {
+  if (quietOverride && millis() > quietUntilMs) {
+    quietOverride = false;
+  }
+
+  bool closed = isTentClosed();
+  int curHour = 12;
+  getCurrentTimeStr(curHour);
+
+  inQuietWindow = quietSchedEn && isHourInWindow(curHour, quietStartH, quietEndH);
+
+  if (quietOverride) {
+    activeLightPct = 0;
+    activeFanIntPct = 0;
+    activeFanExtPct = 20;
+  } else if (autoMode) {
+    int autoLight = 80;
+    int autoFanInt = 40;
+    int autoFanExt = 45;
+    if (growStage == 0) { autoLight = 40; autoFanInt = 25; autoFanExt = 30; }
+    else if (growStage == 1) { autoLight = 75; autoFanInt = 40; autoFanExt = 45; }
+    else { autoLight = 100; autoFanInt = 55; autoFanExt = 60; }
+
+    if (canopyConnected && (canopyTemp > 27.5f || canopyHum > 68.0f)) {
+      autoFanExt = constrain(autoFanExt + 25, 30, 100);
+      autoFanInt = constrain(autoFanInt + 15, 25, 100);
+    }
+
+    // Rispetta la fascia oraria silenziosa impostata nel Setup
+    if (inQuietWindow) {
+      autoFanExt = min(autoFanExt, quietMaxFan);
+      autoFanInt = min(autoFanInt, quietMaxFan);
+    }
+
+    bool schedOn = isLightScheduleOn(curHour);
+    if (!schedOn) {
+      activeLightPct = 0;
+    } else if (!closed && dimOnOpen && autoLight > 10) {
+      activeLightPct = 10;
+    } else {
+      activeLightPct = autoLight;
+    }
+    activeFanIntPct = autoFanInt;
+    activeFanExtPct = autoFanExt;
+  } else {
+    if (!closed && dimOnOpen && manualLightPct > 10) {
+      activeLightPct = 10;
+    } else {
+      activeLightPct = manualLightPct;
+    }
+    activeFanIntPct = manualFanIntPct;
+    activeFanExtPct = manualFanExtPct;
+  }
+
+  dacWrite(DIMMER_PWM_PIN, map(activeLightPct, 0, 100, 0, 255));
+  dimmerConnected = i2cDevicePresent(0x58);
+  if (dimmerConnected) {
+    uint16_t raw12 = map(activeLightPct, 0, 100, 0, 4095);
+    Wire.beginTransmission(0x58);
+    Wire.write(0x02);
+    Wire.write(raw12 & 0xFF);
+    Wire.write((raw12 >> 8) & 0x0F);
+    Wire.endTransmission();
+  }
+  analogWrite(FAN_INT_PIN, map(activeFanIntPct, 0, 100, 0, 255));
+  analogWrite(FAN_EXT_PIN, map(activeFanExtPct, 0, 100, 0, 255));
+
+  updatePowerMetrics();
+}
+
+void readAllSensors() {
+  readCanopySensor();
+  readLeafSensor();
+  readLightSensor();
+  readRootSensor();
+  readSoilSensor();
+  readPowerSensor();
+  dimmerConnected = i2cDevicePresent(0x58);
+  updateVPD();
+}
+
+// --- MOTORE CRITTOGRAFICO END-TO-END 256-BIT + TUNNEL CLOUD CAMUFFATO ---
+void sha256Raw(const String& input, uint8_t out[32]) {
+  mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+             (const uint8_t*)input.c_str(), input.length(), out);
+}
+
+String bytesToHex(const uint8_t* buf, size_t len) {
+  static const char hex[] = "0123456789abcdef";
+  String out = "";
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out += hex[(buf[i] >> 4) & 0x0F];
+    out += hex[buf[i] & 0x0F];
+  }
+  return out;
+}
+
+int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return 0;
+}
+
+String sha256Hex(const String& input) {
+  uint8_t digest[32];
+  sha256Raw(input, digest);
+  return bytesToHex(digest, 32);
+}
+
+void updateCloudTopics() {
+  String tHash = sha256Hex("STEALTH-TOPIC:" + boxId).substring(0, 16);
+  topicTelemetry = "sh/v2/" + tHash + "/t";
+  topicCommand   = "sh/v2/" + tHash + "/c";
+}
+
+String encryptStealth(const String& plain, const String& key) {
+  uint8_t iv[8];
+  for (int i = 0; i < 8; i++) iv[i] = (uint8_t)(esp_random() & 0xFF);
+  String ivHex = bytesToHex(iv, 8);
+  size_t len = plain.length();
+  String cipherHex = "";
+  cipherHex.reserve(len * 2);
+  static const char hex[] = "0123456789abcdef";
+  for (size_t offset = 0; offset < len; offset += 32) {
+    uint8_t ks[32];
+    sha256Raw(key + ":" + ivHex + ":" + String(offset / 32), ks);
+    size_t chunk = min((size_t)32, len - offset);
+    for (size_t j = 0; j < chunk; j++) {
+      uint8_t b = ((uint8_t)plain[offset + j]) ^ ks[j];
+      cipherHex += hex[(b >> 4) & 0x0F];
+      cipherHex += hex[b & 0x0F];
+    }
+  }
+  String macHex = sha256Hex("MAC:" + key + ":" + ivHex + ":" + cipherHex).substring(0, 16);
+  return ivHex + ":" + macHex + ":" + cipherHex;
+}
+
+String decryptStealth(const String& packet, const String& key) {
+  int p1 = packet.indexOf(':');
+  int p2 = packet.indexOf(':', p1 + 1);
+  if (p1 != 16 || p2 != 33) return "";
+  String ivHex     = packet.substring(0, p1);
+  String macHex    = packet.substring(p1 + 1, p2);
+  String cipherHex = packet.substring(p2 + 1);
+  String expectedMac = sha256Hex("MAC:" + key + ":" + ivHex + ":" + cipherHex).substring(0, 16);
+  if (!expectedMac.equalsIgnoreCase(macHex)) return "";
+  size_t byteLen = cipherHex.length() / 2;
+  String plain = "";
+  plain.reserve(byteLen);
+  for (size_t offset = 0; offset < byteLen; offset += 32) {
+    uint8_t ks[32];
+    sha256Raw(key + ":" + ivHex + ":" + String(offset / 32), ks);
+    size_t chunk = min((size_t)32, byteLen - offset);
+    for (size_t j = 0; j < chunk; j++) {
+      size_t idx = (offset + j) * 2;
+      uint8_t c = (hexVal(cipherHex[idx]) << 4) | hexVal(cipherHex[idx + 1]);
+      plain += (char)(c ^ ks[j]);
+    }
+  }
+  return plain;
+}
+
+String buildStatusJson() {
+  bool closed = isTentClosed();
+  String curSsid = apMode ? String(ap_ssid) : WiFi.SSID();
+  String curIp = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  recalcTotalDays();
+  int growthPct = constrain((growDay * 100) / max(1, totalDays), 1, 100);
+
+  float dispTodayWh  = powerConnected ? todayWh : 0.0f;
+  float dispDailyKwh = powerConnected ? (todayWh / 1000.0f) : 0.0f;
+  float dispTotalKwh = powerConnected ? totalKwh : 0.0f;
+
+  String json = "{";
+  json += "\"box_id\":\"" + boxId + "\",";
+  json += "\"box_name\":\"" + boxName + "\",";
+  json += "\"setup_done\":" + String(setupDone ? 1 : 0) + ",";
+  json += "\"cloud\":" + String(cloudConnected ? 1 : 0) + ",";
+  json += "\"ssid\":\"" + curSsid + "\",";
+  json += "\"ip\":\"" + curIp + "\",";
+  json += "\"uptime\":\"" + formatUptime(millis() / 1000) + "\",";
+  json += "\"tenda\":\"" + String(closed ? "Chiusa" : "Aperta") + "\",";
+  json += "\"stage\":" + String(growStage) + ",";
+  json += "\"day\":" + String(growDay) + ",";
+  json += "\"d0\":" + String(daysStage0) + ",";
+  json += "\"d1\":" + String(daysStage1) + ",";
+  json += "\"d2\":" + String(daysStage2) + ",";
+  json += "\"total_days\":" + String(totalDays) + ",";
+  json += "\"growth_pct\":" + String(growthPct) + ",";
+  json += "\"auto_mode\":" + String(autoMode ? 1 : 0) + ",";
+  json += "\"quiet\":" + String(quietOverride ? 1 : 0) + ",";
+  json += "\"q_en\":" + String(quietSchedEn ? 1 : 0) + ",";
+  json += "\"q_start\":" + String(quietStartH) + ",";
+  json += "\"q_end\":" + String(quietEndH) + ",";
+  json += "\"q_fan\":" + String(quietMaxFan) + ",";
+  json += "\"q_win\":" + String(inQuietWindow ? 1 : 0) + ",";
+  json += "\"on_h\":" + String(lightOnHour) + ",";
+  json += "\"off_h\":" + String(lightOffHour) + ",";
+  json += "\"lamp_w\":" + String(maxLampWatts) + ",";
+  json += "\"kwh_price\":" + String(kwhPrice, 2) + ",";
+  json += "\"pwr_conn\":" + String(powerConnected ? 1 : 0) + ",";
+  json += "\"dim_conn\":" + String(dimmerConnected ? 1 : 0) + ",";
+  json += "\"w_now\":" + String(wattNow) + ",";
+  json += "\"w_lamp\":" + String(wattLamp) + ",";
+  json += "\"w_fans\":" + String(wattFans) + ",";
+  json += "\"today_wh\":" + String((int)dispTodayWh) + ",";
+  json += "\"daily_kwh\":" + String(dispDailyKwh, 2) + ",";
+  json += "\"total_kwh\":" + String(dispTotalKwh, 1) + ",";
+  json += "\"chioma_temp\":\"" + (canopyConnected ? (String(canopyTemp, 1) + " C") : String("Non collegato")) + "\",";
+  json += "\"chioma_hum\":\"" + (canopyConnected ? (String(canopyHum, 1) + " %") : String("Non collegato")) + "\",";
+  json += "\"foglia_temp\":\"" + (leafConnected ? (String(leafTemp, 1) + " C") : String("Non collegato")) + "\",";
+  json += "\"vpd\":\"" + (vpdAvailable ? (String(currentVpd, 2) + " kPa") : String("Non collegato")) + "\",";
+  json += "\"luce_lux\":\"" + (lightConnected ? (String((int)lightLux) + " lx") : String("Non collegato")) + "\",";
+  json += "\"radici_temp\":\"" + (rootConnected ? (String(rootTemp, 1) + " C") : String("Non collegato")) + "\",";
+  json += "\"terra_hum\":\"" + (soilConnected ? (String(soilPct) + " %") : String("Non collegato")) + "\",";
+  json += "\"dimmer_target\":" + String(manualLightPct) + ",";
+  json += "\"dimmer_active\":" + String(activeLightPct) + ",";
+  json += "\"fan_int\":" + String(activeFanIntPct) + ",";
+  json += "\"fan_ext\":" + String(activeFanExtPct) + ",";
+  json += "\"outage_min\":" + String(powerOutageMin) + ",";
+  json += "\"u_pin\":\"" + userPin + "\",";
+  json += "\"m_pin\":\"" + masterPin + "\",";
+  json += "\"max_try\":" + String(maxPinTries) + ",";
+  json += "\"acc_log\":\"" + accessLog + "\"";
+  json += "}";
+  return json;
+}
+
+void publishEncryptedStatus() {
+  if (!mqttClient.connected()) return;
+  String plain = buildStatusJson();
+  String enc = encryptStealth(plain, secretKey);
+  mqttClient.publish(topicTelemetry.c_str(), enc.c_str(), true);
+}
+
+void applyKeyVal(const String& k, const String& v) {
+  if (k == "stage") {
+    growStage = constrain(v.toInt(), 0, 2);
+    prefs.putInt("stage", growStage);
+    if (growStage == 0) growDay = 1;
+    else if (growStage == 1) growDay = daysStage0 + 1;
+    else growDay = daysStage0 + daysStage1 + 1;
+    prefs.putInt("day", growDay);
+    time_t nowEp = time(nullptr);
+    if (nowEp > 1700000000UL) {
+      cycleStartEpoch = (uint32_t)nowEp - (uint32_t)((growDay - 1) * 86400UL);
+      prefs.putUInt("startEp", cycleStartEpoch);
+    }
+  } else if (k == "day") {
+    growDay = constrain(v.toInt(), 1, 250);
+    prefs.putInt("day", growDay);
+    if (growDay <= daysStage0) growStage = 0;
+    else if (growDay <= (daysStage0 + daysStage1)) growStage = 1;
+    else growStage = 2;
+    prefs.putInt("stage", growStage);
+    time_t nowEp = time(nullptr);
+    if (nowEp > 1700000000UL) {
+      cycleStartEpoch = (uint32_t)nowEp - (uint32_t)((growDay - 1) * 86400UL);
+      prefs.putUInt("startEp", cycleStartEpoch);
+    }
+  } else if (k == "d0") {
+    daysStage0 = constrain(v.toInt(), 1, 90);
+    prefs.putInt("d0", daysStage0);
+    recalcTotalDays();
+  } else if (k == "d1") {
+    daysStage1 = constrain(v.toInt(), 1, 120);
+    prefs.putInt("d1", daysStage1);
+    recalcTotalDays();
+  } else if (k == "d2") {
+    daysStage2 = constrain(v.toInt(), 1, 150);
+    prefs.putInt("d2", daysStage2);
+    recalcTotalDays();
+  } else if (k == "total") {
+    totalDays = constrain(v.toInt(), 20, 250);
+    prefs.putInt("total", totalDays);
+  } else if (k == "onH") {
+    lightOnHour = constrain(v.toInt(), 0, 23);
+    prefs.putInt("onH", lightOnHour);
+    lightOffHour = (lightOnHour + 18) % 24;
+    if (lightOffHour == 0) lightOffHour = 24;
+    prefs.putInt("offH", lightOffHour);
+  } else if (k == "offH") {
+    lightOffHour = constrain(v.toInt(), 0, 24);
+    prefs.putInt("offH", lightOffHour);
+  } else if (k == "qEn") {
+    quietSchedEn = (v.toInt() == 1);
+    prefs.putBool("qEn", quietSchedEn);
+  } else if (k == "qStart") {
+    quietStartH = constrain(v.toInt(), 0, 23);
+    prefs.putInt("qStart", quietStartH);
+  } else if (k == "qEnd") {
+    quietEndH = constrain(v.toInt(), 0, 23);
+    prefs.putInt("qEnd", quietEndH);
+  } else if (k == "qFan") {
+    quietMaxFan = constrain(v.toInt(), 15, 100);
+    prefs.putInt("qFan", quietMaxFan);
+  } else if (k == "lampW") {
+    maxLampWatts = constrain(v.toInt(), 20, 1000);
+    prefs.putInt("lampW", maxLampWatts);
+  } else if (k == "kwhPrice") {
+    kwhPrice = constrain(v.toFloat(), 0.0f, 5.0f);
+    prefs.putFloat("kwhPrice", kwhPrice);
+  } else if (k == "resetKwh") {
+    todayWh = 0.0f;
+    totalKwh = 0.0f;
+    prefs.putFloat("todayWh", 0.0f);
+    prefs.putFloat("totalKwh", 0.0f);
+  } else if (k == "setupDone" || k == "setup_done") {
+    setupDone = (v.toInt() == 1);
+    prefs.putBool("setupDone", setupDone);
+  } else if (k == "checkSensors") {
+    readAllSensors();
+  } else if (k == "autoMode") {
+    autoMode = (v.toInt() == 1);
+    prefs.putBool("autoMode", autoMode);
+  } else if (k == "quiet") {
+    quietOverride = (v.toInt() == 1);
+    if (quietOverride) quietUntilMs = millis() + 1800000UL;
+  } else if (k == "light") {
+    manualLightPct = constrain(v.toInt(), 0, 100);
+    prefs.putInt("lightPct", manualLightPct);
+  } else if (k == "fani") {
+    manualFanIntPct = constrain(v.toInt(), 0, 100);
+    prefs.putInt("fanInt", manualFanIntPct);
+  } else if (k == "fane") {
+    manualFanExtPct = constrain(v.toInt(), 0, 100);
+    prefs.putInt("fanExt", manualFanExtPct);
+  } else if (k == "boxName" && v.length() > 0) {
+    boxName = v;
+    prefs.putString("boxName", boxName);
+  } else if (k == "boxId" && v.length() > 0) {
+    boxId = v;
+    prefs.putString("boxId", boxId);
+    updateCloudTopics();
+    mqttClient.disconnect();
+  } else if (k == "sKey" && v.length() > 0) {
+    secretKey = v;
+    prefs.putString("sKey", secretKey);
+  } else if (k == "uPin" && v.length() > 0) {
+    userPin = v;
+    prefs.putString("uPin", userPin);
+  } else if (k == "mPin" && v.length() > 0) {
+    masterPin = v;
+    prefs.putString("mPin", masterPin);
+  } else if (k == "maxTry") {
+    maxPinTries = constrain(v.toInt(), 1, 10);
+    prefs.putInt("maxTry", maxPinTries);
+  } else if (k == "logEvt" && v.length() > 0) {
+    String clean = v;
+    clean.replace("\"", "");
+    clean.replace("|", "/");
+    if (accessLog.length() > 0) accessLog = clean + "|" + accessLog;
+    else accessLog = clean;
+    // Mantieni solo gli ultimi 8 eventi per compattezza NVS e MQTT
+    int cnt = 0;
+    for (unsigned int i = 0; i < accessLog.length(); i++) {
+      if (accessLog[i] == '|') {
+        cnt++;
+        if (cnt >= 8) {
+          accessLog = accessLog.substring(0, i);
+          break;
+        }
+      }
+    }
+    prefs.putString("accLog", accessLog);
+  } else if (k == "clearLog") {
+    accessLog = "";
+    prefs.putString("accLog", "");
+  } else if (k == "otaUrl" && v.startsWith("http")) {
+    WiFiClient otaClient;
+    httpUpdate.update(otaClient, v);
+  }
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String packet = "";
+  packet.reserve(length);
+  for (unsigned int i = 0; i < length; i++) packet += (char)payload[i];
+  String cmd = decryptStealth(packet, secretKey);
+  if (cmd.length() == 0) return;
+
+  int start = 0;
+  while (start < (int)cmd.length()) {
+    int amp = cmd.indexOf('&', start);
+    if (amp == -1) amp = cmd.length();
+    String pair = cmd.substring(start, amp);
+    int eq = pair.indexOf('=');
+    if (eq > 0) {
+      applyKeyVal(pair.substring(0, eq), pair.substring(eq + 1));
+    }
+    start = amp + 1;
+  }
+  updateActuators();
+  publishEncryptedStatus();
+}
+
+void handleCloudTunnel() {
+  if (apMode || WiFi.status() != WL_CONNECTED) {
+    cloudConnected = false;
+    return;
+  }
+  if (!mqttClient.connected()) {
+    cloudConnected = false;
+    if (millis() - lastMqttReconnect > 6000) {
+      lastMqttReconnect = millis();
+      String clientId = "sh-node-" + sha256Hex(boxId + String(esp_random())).substring(0, 10);
+      if (mqttClient.connect(clientId.c_str())) {
+        cloudConnected = true;
+        mqttClient.subscribe(topicCommand.c_str());
+        publishEncryptedStatus();
+      }
+    }
+  } else {
+    cloudConnected = true;
+    mqttClient.loop();
+    if (millis() - lastMqttPublish > 3000) {
+      lastMqttPublish = millis();
+      publishEncryptedStatus();
+    }
+  }
+}
+
+const char* getAppHTML() {
+  static const char APP_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="it">
 <head>
 <meta charset="utf-8">
@@ -337,6 +1156,60 @@ input[type=number],input[type=text],select{
   margin-top:8px;padding:9px;background:var(--blue-soft);border:1px dashed var(--blue-bright);
   border-radius:10px;font-size:11.5px;word-break:break-all;color:var(--blue);font-weight:600;
 }
+
+/* --- CAMUFFAMENTO TERMOSTATO E SCHERMATA BLOCCO PIN / ERRORE --- */
+.thermo-dial{
+  width:148px;height:148px;margin:10px auto 14px auto;border-radius:50%;
+  background:radial-gradient(circle at 35% 30%,#FFFFFF 0%,#EFF6FF 70%,#DBEAFE 100%);
+  border:6px solid var(--blue-border);
+  box-shadow:0 12px 28px rgba(30,64,175,0.12),inset 0 2px 8px rgba(255,255,255,0.9);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;
+}
+.thermo-dial::after{
+  content:"";position:absolute;inset:7px;border-radius:50%;
+  border:2px dashed rgba(37,99,235,0.28);pointer-events:none;
+}
+.thermo-temp{font-size:31px;font-weight:900;color:var(--blue);line-height:1;}
+.thermo-lbl{font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase;margin-top:5px;letter-spacing:0.06em;}
+.thermo-eco{
+  display:inline-flex;align-items:center;gap:4px;margin-top:5px;
+  padding:2px 8px;border-radius:999px;background:var(--green-bg);
+  color:var(--green-tx);font-size:10px;font-weight:800;
+}
+.pin-dots{
+  display:flex;justify-content:center;gap:10px;margin:12px 0;
+}
+.pin-input-big{
+  width:100%;max-width:220px;padding:12px 14px;font-size:20px;font-weight:900;
+  letter-spacing:0.28em;text-align:center;border-radius:14px;
+  border:2px solid var(--blue-border);background:#F8FAFC;color:var(--blue);
+  outline:none;
+}
+.pin-input-big:focus{border-color:var(--blue-bright);background:#FFFFFF;}
+.keypad{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:8px;
+  max-width:250px;margin:12px auto 0 auto;
+}
+.kp-btn{
+  padding:13px 0;border-radius:12px;background:var(--card);
+  border:1px solid var(--line);font-size:17px;font-weight:800;
+  color:var(--text);cursor:pointer;transition:background 0.12s,transform 0.1s;
+}
+.kp-btn:active{background:var(--blue-soft);transform:scale(0.96);}
+.kp-btn.act{background:var(--blue-bright);color:#FFFFFF;border-color:var(--blue-bright);}
+.log-list{
+  display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto;margin-top:6px;
+}
+.log-item{
+  padding:8px 10px;border-radius:10px;background:#FFFFFF;border:1px solid var(--line);
+  font-size:11.5px;display:flex;justify-content:space-between;align-items:center;gap:8px;
+}
+.log-badge{
+  font-size:10px;font-weight:800;padding:2px 7px;border-radius:999px;white-space:nowrap;
+}
+.log-badge.ok{background:var(--green-bg);color:var(--green-tx);border:1px solid var(--green-bd);}
+.log-badge.err{background:var(--red-bg);color:var(--red-tx);border:1px solid var(--red-bd);}
+.log-badge.warn{background:var(--amber-bg);color:var(--amber-tx);border:1px solid var(--amber-bd);}
 </style>
 </head>
 <body>
@@ -353,6 +1226,60 @@ input[type=number],input[type=text],select{
 <div class="wrap">
 
   <!-- =========================================================
+       VISTA 0A: SCHERMATA DI ERRORE SE SI APRE /smart-climate SENZA CODICE UNITA
+       ========================================================= -->
+  <div class="screen hidden anim-in" id="unpairedScreen" style="text-align:center;">
+    <div class="thermo-dial" style="border-color:#FECACA;background:radial-gradient(circle,#FFFFFF 0%,#FEF2F2 100%);">
+      <div class="thermo-temp" style="color:var(--red-tx);">E403</div>
+      <div class="thermo-lbl">Termostato</div>
+      <div class="thermo-eco" style="background:var(--red-bg);color:var(--red-tx);">Non Associato</div>
+    </div>
+    <div style="font-size:18px;font-weight:800;color:var(--text);">Errore Connessione Terminale</div>
+    <div style="font-size:12.5px;color:var(--muted);margin:8px 0 16px 0;line-height:1.45;">
+      Nessun nodo termostato specificato nell'indirizzo.<br>
+      Inserisci il codice di accoppiamento dell'unit&agrave; (es. <b>?unit=BOX-01&amp;key=...</b>) per collegarti:
+    </div>
+    <input type="text" id="pair_code_in" placeholder="?unit=BOX-01&key=..." style="width:100%;padding:11px;border-radius:11px;margin-bottom:10px;font-size:12.5px;">
+    <button class="btn-full btn-primary" onclick="applyPairingCode()">Collega Terminale</button>
+  </div>
+
+  <!-- =========================================================
+       VISTA 0B: BLOCCO PIN CAMUFFATO DA TERMOSTATO SMART CON MAX TENTATIVI
+       ========================================================= -->
+  <div class="screen hidden anim-in" id="pinLockScreen" style="text-align:center;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--line);">
+      <span style="font-size:12px;font-weight:800;color:var(--blue);text-transform:uppercase;letter-spacing:0.04em;" id="pinScreenTitle">Smart Thermostat Tado</span>
+      <span style="font-size:11px;font-weight:700;color:var(--muted);" id="pinTargetBadge">Zona Giorno</span>
+    </div>
+
+    <div class="thermo-dial">
+      <div class="thermo-temp">21.5&deg;C</div>
+      <div class="thermo-lbl">Clima Casa</div>
+      <div class="thermo-eco">&bull; Eco Active</div>
+    </div>
+
+    <div style="font-size:15px;font-weight:800;color:var(--text);margin-bottom:4px;">Blocco Sicurezza Termostato</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;" id="pinStatusMsg">Inserisci il codice PIN per sbloccare il terminale</div>
+
+    <input type="password" id="pinInputBox" class="pin-input-big" maxlength="10" placeholder="&bull;&bull;&bull;&bull;" inputmode="numeric" onkeydown="if(event.key==='Enter')submitPinUnlock()">
+
+    <div class="keypad" id="pinKeypad">
+      <button class="kp-btn" onclick="pressPinKey('1')">1</button>
+      <button class="kp-btn" onclick="pressPinKey('2')">2</button>
+      <button class="kp-btn" onclick="pressPinKey('3')">3</button>
+      <button class="kp-btn" onclick="pressPinKey('4')">4</button>
+      <button class="kp-btn" onclick="pressPinKey('5')">5</button>
+      <button class="kp-btn" onclick="pressPinKey('6')">6</button>
+      <button class="kp-btn" onclick="pressPinKey('7')">7</button>
+      <button class="kp-btn" onclick="pressPinKey('8')">8</button>
+      <button class="kp-btn" onclick="pressPinKey('9')">9</button>
+      <button class="kp-btn" onclick="pressPinKey('C')" style="color:var(--red-tx);">C</button>
+      <button class="kp-btn" onclick="pressPinKey('0')">0</button>
+      <button class="kp-btn act" onclick="submitPinUnlock()">OK</button>
+    </div>
+  </div>
+
+  <!-- =========================================================
        VISTA 1: MODALITA MASTER (SOLO SCORRIMENTO TRA LE UNITA)
        Premendo su un'unita apre il Sito Principale con Freccia Indietro
        ========================================================= -->
@@ -362,16 +1289,31 @@ input[type=number],input[type=text],select{
         <div style="font-size:18px;font-weight:800;color:var(--blue);">Pannello Master</div>
         <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="cloudState">Tunnel Criptato E2EE 256-bit Attivo</div>
       </div>
-      <span class="m-pill">Tutte le Unita</span>
-    </div>
-
-    <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;font-weight:600;">
-      Scorri le tue centraline e premi su un'unita per aprire il suo sito principale:
     </div>
 
     <div class="u-list" id="unitCardsList"></div>
 
     <div class="sec-card" style="margin-top:16px;">
+      <div class="sec-title">Sicurezza e PIN Master (Apre Tutte le Unit&agrave;)</div>
+      <div class="row">
+        <span class="row-lbl">PIN Master</span>
+        <div><input type="text" id="mst_pin_in" value="2026" style="width:90px"> <button class="back-btn" onclick="saveMasterPinConfig()">Salva</button></div>
+      </div>
+      <div class="row">
+        <span class="row-lbl">Max Tentativi PIN prima del Blocco</span>
+        <div><input type="number" id="mst_max_try" min="1" max="10" value="3" style="width:65px" onchange="saveMasterPinConfig()"> tentativi</div>
+      </div>
+    </div>
+
+    <div class="sec-card">
+      <div class="sec-title">Registro Accessi e Tentativi al Sito</div>
+      <div class="log-list" id="masterAccessLog">
+        <div style="font-size:12px;color:var(--muted);padding:6px 0;">Nessun tentativo registrato</div>
+      </div>
+      <button class="btn-full" onclick="clearAccessLogs()">Svuota Registro Accessi</button>
+    </div>
+
+    <div class="sec-card">
       <div class="sec-title">Aggiungi Nuova Centralina al Master</div>
       <div class="row"><span class="row-lbl">Nome Unita</span><input type="text" id="new_name" placeholder="Unita 02" style="width:135px"></div>
       <div class="row"><span class="row-lbl">Codice Unita</span><input type="text" id="new_id" placeholder="BOX-02" style="width:135px"></div>
@@ -666,8 +1608,32 @@ input[type=number],input[type=text],select{
         </div>
       </div>
 
+      <div class="sec-card">
+        <div class="sec-title">Sicurezza e PIN di Accesso</div>
+        <div class="row">
+          <span class="row-lbl">PIN Utente (Questa Centralina)</span>
+          <div><input type="text" id="adv_upin" value="1234" style="width:95px" onchange="saveUnitPinConfig()"></div>
+        </div>
+        <div class="row" id="row_adv_mpin">
+          <span class="row-lbl">PIN Master (Tutte le Centraline)</span>
+          <div><input type="text" id="adv_mpin" value="2026" style="width:95px" onchange="saveUnitPinConfig()"></div>
+        </div>
+        <div class="row">
+          <span class="row-lbl">Max Tentativi Errati</span>
+          <div><input type="number" id="adv_maxtry" min="1" max="10" value="3" style="width:65px" onchange="saveUnitPinConfig()"></div>
+        </div>
+      </div>
+
       <!-- SEZIONE RETE, WIFI E LINK UTENTE (SOLO MASTER/LOCALE, VALORI FISSI NON MODIFICABILI) -->
       <div id="masterOnlySec">
+        <div class="sec-card">
+          <div class="sec-title">Registro Accessi e Tentativi (Chi apre il sito)</div>
+          <div class="log-list" id="unitAccessLog">
+            <div style="font-size:12px;color:var(--muted);padding:6px 0;">Nessun tentativo registrato</div>
+          </div>
+          <button class="btn-full" onclick="clearAccessLogs()">Svuota Registro Accessi</button>
+        </div>
+
         <div class="sec-card">
           <div class="sec-title">Link Esclusivo per l'Utente (Vede SOLO questa Scatola)</div>
           <div class="share-box" id="friendLinkBox">--</div>
@@ -819,13 +1785,15 @@ function hideLoader() {
   if(el) el.classList.add('hide');
 }
 
-// --- PARAMETRI URL E UNITA ---
+// --- PARAMETRI URL, ERRORE URL SENZA CODICE E BLOCCO PIN CAMUFFATO ---
 const rawQuery = window.location.search || (window.location.hash.includes('=') ? '?' + window.location.hash.substring(1) : '');
 const urlParams = new URLSearchParams(rawQuery);
 const singleUnitId  = urlParams.get('unit');
 const singleUnitKey = urlParams.get('key');
 const isSingleUser  = !!(singleUnitId && singleUnitKey);
 const isMasterMode  = !isSingleUser && (DEFAULT_MASTER || window.location.pathname.includes('master') || urlParams.get('master') === '1');
+const isRemoteSite  = window.location.hostname.includes('github.io');
+const isUnpairedRoot = isRemoteSite && !isSingleUser && !isMasterMode;
 
 let units = [
   { id: "BOX-01", name: "Unita 01 (Principale)", key: "CLIMA-2026-KEY01", online: false, data: null },
@@ -840,6 +1808,8 @@ try {
 if(isSingleUser) {
   units = [{ id: singleUnitId, name: singleUnitId, key: singleUnitKey, online: false, data: null }];
   document.getElementById('masterOnlySec').classList.add('hidden');
+  const rmp = document.getElementById('row_adv_mpin');
+  if(rmp) rmp.classList.add('hidden');
 }
 
 let activeIdx = 0;
@@ -848,16 +1818,224 @@ let curQuiet = false;
 let mqttClient = null;
 let wizardAutoShown = false;
 
+// --- STATO SICUREZZA PIN E REGISTRO ACCESSI ---
+let masterPinCode = localStorage.getItem('sc_master_pin') || "2026";
+let userPinCode   = localStorage.getItem('sc_user_pin_' + (singleUnitId || 'BOX-01')) || "1234";
+let maxPinTries   = parseInt(localStorage.getItem('sc_max_tries') || "3", 10);
+let pinUnlocked   = false;
+let masterUnlocked = (sessionStorage.getItem('sc_master_unlocked') === '1');
+let visitorIp     = "Rete";
+let cloudAuditLogs = [];
+const AUDIT_TOPIC = "sh/v2/" + sha256Hex("STEALTH-AUDIT-MASTER-2026").substring(0, 16) + "/a";
+
+fetch('https://api.ipify.org?format=json').then(r=>r.json()).then(j=>{ if(j && j.ip) visitorIp = j.ip; }).catch(()=>{});
+
+function getDeviceShort(){
+  const ua = navigator.userAgent || "";
+  if(/iPhone|iPad|iPod/i.test(ua)) return "iPhone/iOS";
+  if(/Android/i.test(ua)) return "Android";
+  if(/Macintosh/i.test(ua)) return "Mac";
+  if(/Windows/i.test(ua)) return "PC Win";
+  return "Browser";
+}
+
+function nowShortStr(){
+  const d = new Date();
+  const dd = String(d.getDate()).padStart(2,'0') + "/" + String(d.getMonth()+1).padStart(2,'0');
+  const tt = String(d.getHours()).padStart(2,'0') + ":" + String(d.getMinutes()).padStart(2,'0');
+  return dd + " " + tt;
+}
+
+function recordAccessAttempt(statusTag, targetName){
+  const entry = nowShortStr() + " \u2022 " + targetName + " \u2022 " + statusTag + " (" + visitorIp + " - " + getDeviceShort() + ")";
+  cloudAuditLogs.unshift(entry);
+  if(cloudAuditLogs.length > 12) cloudAuditLogs = cloudAuditLogs.slice(0, 12);
+  try { localStorage.setItem('sc_audit_logs', JSON.stringify(cloudAuditLogs)); } catch(e){}
+  renderAccessLogs();
+
+  if(mqttClient && mqttClient.connected){
+    mqttClient.publish(AUDIT_TOPIC, JSON.stringify(cloudAuditLogs), { retain: true });
+  }
+  if(!isUnpairedRoot){
+    sendCmd('logEvt=' + encodeURIComponent(entry));
+  }
+}
+
+function renderAccessLogs(){
+  const mBox = document.getElementById('masterAccessLog');
+  const uBox = document.getElementById('unitAccessLog');
+  const espLogs = (units[activeIdx] && units[activeIdx].data && units[activeIdx].data.acc_log)
+    ? units[activeIdx].data.acc_log.split('|').filter(Boolean)
+    : [];
+  const merged = [...cloudAuditLogs];
+  espLogs.forEach(l => { if(!merged.includes(l)) merged.push(l); });
+
+  const html = merged.length === 0
+    ? '<div style="font-size:12px;color:var(--muted);padding:6px 0;">Nessun tentativo registrato</div>'
+    : merged.slice(0, 12).map(item => {
+        let cls = "warn", lbl = "VISITA";
+        if(item.includes("ACCESSO OK")) { cls = "ok"; lbl = "ENTRATO"; }
+        else if(item.includes("BLOCCO")) { cls = "err"; lbl = "BLOCCATO"; }
+        else if(item.includes("ERRATO")) { cls = "err"; lbl = "PIN ERRATO"; }
+        else if(item.includes("SENZA CODICE")) { cls = "warn"; lbl = "NO CODICE"; }
+        return '<div class="log-item"><span style="color:var(--text);font-weight:600;">' + item + '</span><span class="log-badge ' + cls + '">' + lbl + '</span></div>';
+      }).join('');
+
+  if(mBox) mBox.innerHTML = html;
+  if(uBox) uBox.innerHTML = html;
+}
+
+function clearAccessLogs(){
+  cloudAuditLogs = [];
+  try { localStorage.removeItem('sc_audit_logs'); } catch(e){}
+  if(mqttClient && mqttClient.connected){
+    mqttClient.publish(AUDIT_TOPIC, JSON.stringify([]), { retain: true });
+  }
+  if(units[activeIdx] && units[activeIdx].data) units[activeIdx].data.acc_log = "";
+  sendCmd('clearLog=1');
+  renderAccessLogs();
+}
+
+function applyPairingCode(){
+  let val = document.getElementById('pair_code_in').value.trim();
+  if(!val) return;
+  const matched = units.find(u => u.id.toUpperCase() === val.toUpperCase());
+  if(matched){
+    window.location.href = window.location.pathname + "?unit=" + encodeURIComponent(matched.id) + "&key=" + encodeURIComponent(matched.key);
+    return;
+  }
+  if(val.includes('?')) val = val.substring(val.indexOf('?'));
+  else if(!val.startsWith('?')) val = '?' + val;
+  window.location.href = window.location.pathname + val;
+}
+
+function pressPinKey(k){
+  const inp = document.getElementById('pinInputBox');
+  if(!inp || inp.disabled) return;
+  if(k === 'C') inp.value = '';
+  else if(inp.value.length < 10) inp.value += k;
+}
+
+function checkLockoutState(){
+  const lockUntil = parseInt(localStorage.getItem('sc_pin_lock_until') || "0", 10);
+  const now = Date.now();
+  const msgEl = document.getElementById('pinStatusMsg');
+  const inp   = document.getElementById('pinInputBox');
+  if(lockUntil > now){
+    const remSec = Math.ceil((lockUntil - now) / 1000);
+    const mm = String(Math.floor(remSec / 60)).padStart(2,'0');
+    const ss = String(remSec % 60).padStart(2,'0');
+    if(msgEl){
+      msgEl.style.color = "var(--red-tx)";
+      msgEl.style.fontWeight = "800";
+      msgEl.textContent = "TERMINALE BLOCCATO \u2022 Riprova tra " + mm + ":" + ss;
+    }
+    if(inp) inp.disabled = true;
+    return true;
+  } else {
+    if(inp && inp.disabled){
+      inp.disabled = false;
+      localStorage.setItem('sc_pin_fails', '0');
+      if(msgEl){
+        msgEl.style.color = "var(--muted)";
+        msgEl.textContent = "Inserisci il codice PIN per sbloccare il terminale";
+      }
+    }
+    return false;
+  }
+}
+setInterval(checkLockoutState, 1000);
+
+function submitPinUnlock(){
+  if(checkLockoutState()) return;
+  const inp = document.getElementById('pinInputBox');
+  const entered = (inp ? inp.value.trim() : "");
+  if(!entered) return;
+
+  const targetLbl = isMasterMode ? "MASTER" : (units[activeIdx] ? units[activeIdx].id : "BOX-01");
+  const validMaster = (entered === masterPinCode);
+  const validUser   = (!isMasterMode && entered === userPinCode);
+
+  if(validMaster || validUser){
+    pinUnlocked = true;
+    localStorage.setItem('sc_pin_fails', '0');
+    if(validMaster){
+      masterUnlocked = true;
+      sessionStorage.setItem('sc_master_unlocked', '1');
+    }
+    sessionStorage.setItem('sc_unlocked_' + targetLbl, '1');
+    recordAccessAttempt("ACCESSO OK", targetLbl);
+    document.getElementById('pinLockScreen').classList.add('hidden');
+    if(isMasterMode){
+      showMasterList();
+    } else {
+      document.getElementById('unitMainScreen').classList.remove('hidden');
+    }
+  } else {
+    let fails = parseInt(localStorage.getItem('sc_pin_fails') || "0", 10) + 1;
+    localStorage.setItem('sc_pin_fails', String(fails));
+    if(inp) inp.value = "";
+    const msgEl = document.getElementById('pinStatusMsg');
+    if(fails >= maxPinTries){
+      const lockUntil = Date.now() + 5 * 60 * 1000; // 5 minuti di blocco
+      localStorage.setItem('sc_pin_lock_until', String(lockUntil));
+      recordAccessAttempt("BLOCCO MAX TENTATIVI", targetLbl);
+      checkLockoutState();
+    } else {
+      const left = Math.max(0, maxPinTries - fails);
+      recordAccessAttempt("PIN ERRATO", targetLbl);
+      if(msgEl){
+        msgEl.style.color = "var(--red-tx)";
+        msgEl.style.fontWeight = "700";
+        msgEl.textContent = "PIN Errato \u2022 Tentativi rimasti: " + left + " su " + maxPinTries;
+      }
+    }
+  }
+}
+
+function saveMasterPinConfig(){
+  const mp = document.getElementById('mst_pin_in').value.trim();
+  const mt = Math.max(1, Math.min(10, parseInt(document.getElementById('mst_max_try').value, 10) || 3));
+  if(mp){
+    masterPinCode = mp;
+    localStorage.setItem('sc_master_pin', mp);
+  }
+  maxPinTries = mt;
+  localStorage.setItem('sc_max_tries', String(mt));
+  units.forEach(u => sendCmd('mPin=' + encodeURIComponent(masterPinCode) + '&maxTry=' + maxPinTries, u));
+}
+
+function saveUnitPinConfig(){
+  const up = document.getElementById('adv_upin').value.trim();
+  const mp = document.getElementById('adv_mpin').value.trim();
+  const mt = Math.max(1, Math.min(10, parseInt(document.getElementById('adv_maxtry').value, 10) || 3));
+  if(up){
+    userPinCode = up;
+    localStorage.setItem('sc_user_pin_' + units[activeIdx].id, up);
+  }
+  if(mp && !isSingleUser){
+    masterPinCode = mp;
+    localStorage.setItem('sc_master_pin', mp);
+  }
+  maxPinTries = mt;
+  localStorage.setItem('sc_max_tries', String(mt));
+  sendCmd('uPin=' + encodeURIComponent(userPinCode) + '&mPin=' + encodeURIComponent(masterPinCode) + '&maxTry=' + maxPinTries);
+}
+
 const stageTitles = ["Fase della piantina", "Fase vegetativa", "Fase di fioritura"];
 
 function showMasterList(){
+  document.getElementById('pinLockScreen').classList.add('hidden');
   document.getElementById('masterListScreen').classList.remove('hidden');
   document.getElementById('unitMainScreen').classList.add('hidden');
   renderMasterCards();
+  renderAccessLogs();
 }
 
 function openUnitFromMaster(idx){
+  // Il PIN Master sblocca automaticamente l'ingresso su ogni centralina
   activeIdx = idx;
+  pinUnlocked = true;
   showLoader("Apertura " + units[idx].name + "...", "Caricamento stato e sensori", 450);
   document.getElementById('masterListScreen').classList.add('hidden');
   document.getElementById('unitMainScreen').classList.remove('hidden');
@@ -993,7 +2171,7 @@ function renderMasterCards(){
       '<div class="u-stats">' +
         '<div><div class="u-st-lbl">Fase</div><div class="u-st-val">' + stName.replace('Fase ', '') + '</div></div>' +
         '<div><div class="u-st-lbl">Clima</div><div class="u-st-val">' + tempTxt + '</div></div>' +
-        '<div><div class="u-st-lbl">Consumo</div><div class="u-st-val" style="color:var(--blue-bright)">\u26A1 ' + wattTxt + '</div></div>' +
+        '<div><div class="u-st-lbl">Consumo</div><div class="u-st-val" style="color:var(--blue-bright)">' + wattTxt + '</div></div>' +
       '</div>' +
       '<div class="u-foot"><span>' + dayTxt + '</span><span>Tocca per aprire il sito principale \u2192</span></div>' +
     '</div>';
@@ -1242,6 +2420,25 @@ function renderUnitData(d){
   if(d.box_name) document.getElementById('in_boxname').textContent = d.box_name;
   if(d.box_id)   document.getElementById('in_boxid').textContent   = d.box_id;
   if(d.skey)     document.getElementById('in_skey').textContent     = d.skey;
+
+  if(d.u_pin){
+    userPinCode = d.u_pin;
+    localStorage.setItem('sc_user_pin_' + (d.box_id || 'BOX-01'), d.u_pin);
+    if(document.activeElement.id !== 'adv_upin') document.getElementById('adv_upin').value = d.u_pin;
+  }
+  if(d.m_pin){
+    masterPinCode = d.m_pin;
+    localStorage.setItem('sc_master_pin', d.m_pin);
+    if(document.activeElement.id !== 'adv_mpin') document.getElementById('adv_mpin').value = d.m_pin;
+    if(document.activeElement.id !== 'mst_pin_in') document.getElementById('mst_pin_in').value = d.m_pin;
+  }
+  if(d.max_try){
+    maxPinTries = d.max_try;
+    localStorage.setItem('sc_max_tries', String(d.max_try));
+    if(document.activeElement.id !== 'adv_maxtry') document.getElementById('adv_maxtry').value = d.max_try;
+    if(document.activeElement.id !== 'mst_max_try') document.getElementById('mst_max_try').value = d.max_try;
+  }
+  renderAccessLogs();
 }
 
 function updateFriendLink(){
@@ -1355,6 +2552,7 @@ function sendOtaUrl(allUnits){
 
 function subscribeAllUnits(){
   if(!mqttClient || !mqttClient.connected) return;
+  mqttClient.subscribe(AUDIT_TOPIC);
   units.forEach(u => {
     const tHash = getTopicHash(u.id);
     mqttClient.subscribe("sh/v2/" + tHash + "/t");
@@ -1373,9 +2571,23 @@ function startCloudWSS(){
     const cs = document.getElementById('cloudState');
     if(cs) cs.textContent = "Cloud WSS + Crittografia 256-bit Connesso";
     subscribeAllUnits();
+    if(isUnpairedRoot && ! window._unpairedLogged){
+      window._unpairedLogged = true;
+      setTimeout(() => recordAccessAttempt("SENZA CODICE", "SITO BASE"), 600);
+    }
   });
   mqttClient.on('message', (topic, message) => {
     const packet = message.toString();
+    if(topic === AUDIT_TOPIC){
+      try {
+        const arr = JSON.parse(packet);
+        if(Array.isArray(arr)){
+          cloudAuditLogs = arr;
+          renderAccessLogs();
+        }
+      } catch(e){}
+      return;
+    }
     units.forEach((u, idx) => {
       const tHash = getTopicHash(u.id);
       if(topic === ("sh/v2/" + tHash + "/t")){
@@ -1386,7 +2598,12 @@ function startCloudWSS(){
             u.online = true;
             if(u.data.box_name) u.name = u.data.box_name;
             renderMasterCards();
-            if(idx === activeIdx) renderUnitData(u.data);
+            if(idx === activeIdx && pinUnlocked) renderUnitData(u.data);
+            else if(idx === activeIdx && u.data){
+              if(u.data.u_pin) userPinCode = u.data.u_pin;
+              if(u.data.m_pin) masterPinCode = u.data.m_pin;
+              if(u.data.max_try) maxPinTries = u.data.max_try;
+            }
           } catch(e){}
         }
       }
@@ -1404,18 +2621,42 @@ async function pullLocalFallback(){
     u0.name = d.box_name || u0.name;
     u0.data = d;
     u0.online = true;
+    if(d.u_pin) userPinCode = d.u_pin;
+    if(d.m_pin) masterPinCode = d.m_pin;
+    if(d.max_try) maxPinTries = d.max_try;
     renderMasterCards();
-    if(units[activeIdx].id === u0.id) renderUnitData(d);
+    if(units[activeIdx].id === u0.id && pinUnlocked) renderUnitData(d);
   } catch(e){}
 }
 
-// Avvio con animazione caricamento
-setTimeout(hideLoader, 1600);
-if(isMasterMode){
-  showMasterList();
-} else {
+// Avvio con animazione caricamento e controllo PIN / URL
+try {
+  const savedLogs = JSON.parse(localStorage.getItem('sc_audit_logs'));
+  if(Array.isArray(savedLogs)) cloudAuditLogs = savedLogs;
+} catch(e){}
+
+setTimeout(hideLoader, 1200);
+if(isUnpairedRoot){
+  document.getElementById('unpairedScreen').classList.remove('hidden');
+  document.getElementById('pinLockScreen').classList.add('hidden');
   document.getElementById('masterListScreen').classList.add('hidden');
-  document.getElementById('unitMainScreen').classList.remove('hidden');
+  document.getElementById('unitMainScreen').classList.add('hidden');
+} else {
+  const targetLbl = isMasterMode ? "MASTER" : (units[activeIdx] ? units[activeIdx].id : "BOX-01");
+  const alreadyUnlocked = masterUnlocked || (sessionStorage.getItem('sc_unlocked_' + targetLbl) === '1');
+  if(alreadyUnlocked){
+    pinUnlocked = true;
+    document.getElementById('pinLockScreen').classList.add('hidden');
+    if(isMasterMode) showMasterList();
+    else document.getElementById('unitMainScreen').classList.remove('hidden');
+  } else {
+    pinUnlocked = false;
+    document.getElementById('pinTargetBadge').textContent = isMasterMode ? "Controllo Centrale" : ("Zona " + targetLbl);
+    document.getElementById('pinLockScreen').classList.remove('hidden');
+    document.getElementById('masterListScreen').classList.add('hidden');
+    document.getElementById('unitMainScreen').classList.add('hidden');
+    checkLockoutState();
+  }
 }
 updateFriendLink();
 startCloudWSS();
