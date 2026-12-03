@@ -3,6 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#1E40AF">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Smart Climate">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
 <title>Smart Climate</title>
 <script src="https://unpkg.com/mqtt@5.3.4/dist/mqtt.min.js" async></script>
 <style>
@@ -338,28 +344,19 @@ input[type=number],input[type=text],select{
   border-radius:10px;font-size:11.5px;word-break:break-all;color:var(--blue);font-weight:600;
 }
 
-/* --- CAMUFFAMENTO TERMOSTATO E SCHERMATA BLOCCO PIN / ERRORE --- */
-.thermo-dial{
-  width:148px;height:148px;margin:10px auto 14px auto;border-radius:50%;
-  background:radial-gradient(circle at 35% 30%,#FFFFFF 0%,#EFF6FF 70%,#DBEAFE 100%);
-  border:6px solid var(--blue-border);
-  box-shadow:0 12px 28px rgba(30,64,175,0.12),inset 0 2px 8px rgba(255,255,255,0.9);
-  display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;
+/* --- SCHERMATA BLOCCO PIN E ALLARME GROWBOX DISCONNESSA --- */
+.alarm-banner{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:12px 14px;border-radius:14px;margin-bottom:14px;
+  background:var(--red-bg);border:2px solid var(--red-bd);color:var(--red-tx);
+  animation:pulseRed 1.6s infinite;
 }
-.thermo-dial::after{
-  content:"";position:absolute;inset:7px;border-radius:50%;
-  border:2px dashed rgba(37,99,235,0.28);pointer-events:none;
+@keyframes pulseRed{
+  0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,0.28);}
+  50%{box-shadow:0 0 0 6px rgba(239,68,68,0);}
 }
-.thermo-temp{font-size:31px;font-weight:900;color:var(--blue);line-height:1;}
-.thermo-lbl{font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase;margin-top:5px;letter-spacing:0.06em;}
-.thermo-eco{
-  display:inline-flex;align-items:center;gap:4px;margin-top:5px;
-  padding:2px 8px;border-radius:999px;background:var(--green-bg);
-  color:var(--green-tx);font-size:10px;font-weight:800;
-}
-.pin-dots{
-  display:flex;justify-content:center;gap:10px;margin:12px 0;
-}
+.alarm-title{font-size:13.5px;font-weight:900;letter-spacing:0.01em;}
+.alarm-sub{font-size:11.5px;font-weight:600;opacity:0.9;margin-top:2px;}
 .pin-input-big{
   width:100%;max-width:220px;padding:12px 14px;font-size:20px;font-weight:900;
   letter-spacing:0.28em;text-align:center;border-radius:14px;
@@ -410,37 +407,20 @@ input[type=number],input[type=text],select{
        VISTA 0A: SCHERMATA DI ERRORE SE SI APRE /smart-climate SENZA CODICE UNITA
        ========================================================= -->
   <div class="screen hidden anim-in" id="unpairedScreen" style="text-align:center;">
-    <div class="thermo-dial" style="border-color:#FECACA;background:radial-gradient(circle,#FFFFFF 0%,#FEF2F2 100%);">
-      <div class="thermo-temp" style="color:var(--red-tx);">E403</div>
-      <div class="thermo-lbl">Termostato</div>
-      <div class="thermo-eco" style="background:var(--red-bg);color:var(--red-tx);">Non Associato</div>
-    </div>
-    <div style="font-size:18px;font-weight:800;color:var(--text);">Errore Connessione Terminale</div>
-    <div style="font-size:12.5px;color:var(--muted);margin:8px 0 16px 0;line-height:1.45;">
-      Nessun nodo termostato specificato nell'indirizzo.<br>
-      Inserisci il codice di accoppiamento dell'unit&agrave; (es. <b>?unit=BOX-01&amp;key=...</b>) per collegarti:
+    <div style="font-size:18px;font-weight:800;color:var(--red-tx);margin-bottom:6px;">Errore: Nessuna Unit&agrave; Associata</div>
+    <div style="font-size:12.5px;color:var(--muted);margin:6px 0 16px 0;line-height:1.45;">
+      Inserisci il codice dell'unit&agrave; (es. <b>?unit=BOX-01&amp;key=...</b>) per collegarti:
     </div>
     <input type="text" id="pair_code_in" placeholder="?unit=BOX-01&key=..." style="width:100%;padding:11px;border-radius:11px;margin-bottom:10px;font-size:12.5px;">
-    <button class="btn-full btn-primary" onclick="applyPairingCode()">Collega Terminale</button>
+    <button class="btn-full btn-primary" onclick="applyPairingCode()">Apri Centralina</button>
   </div>
 
   <!-- =========================================================
-       VISTA 0B: BLOCCO PIN CAMUFFATO DA TERMOSTATO SMART CON MAX TENTATIVI
+       VISTA 0B: SOLO BLOCCO PIN CON MAX TENTATIVI (SENZA TERMOSTATO/FOTO)
        ========================================================= -->
   <div class="screen hidden anim-in" id="pinLockScreen" style="text-align:center;">
-    <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--line);">
-      <span style="font-size:12px;font-weight:800;color:var(--blue);text-transform:uppercase;letter-spacing:0.04em;" id="pinScreenTitle">Smart Thermostat Tado</span>
-      <span style="font-size:11px;font-weight:700;color:var(--muted);" id="pinTargetBadge">Zona Giorno</span>
-    </div>
-
-    <div class="thermo-dial">
-      <div class="thermo-temp">21.5&deg;C</div>
-      <div class="thermo-lbl">Clima Casa</div>
-      <div class="thermo-eco">&bull; Eco Active</div>
-    </div>
-
-    <div style="font-size:15px;font-weight:800;color:var(--text);margin-bottom:4px;">Blocco Sicurezza Termostato</div>
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;" id="pinStatusMsg">Inserisci il codice PIN per sbloccare il terminale</div>
+    <div style="font-size:17px;font-weight:800;color:var(--blue);margin-bottom:4px;" id="pinTargetBadge">Inserisci PIN</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:12px;" id="pinStatusMsg">Inserisci il codice PIN per accedere</div>
 
     <input type="password" id="pinInputBox" class="pin-input-big" maxlength="10" placeholder="&bull;&bull;&bull;&bull;" inputmode="numeric" onkeydown="if(event.key==='Enter')submitPinUnlock()">
 
@@ -494,6 +474,8 @@ input[type=number],input[type=text],select{
       <button class="btn-full" onclick="clearAccessLogs()">Svuota Registro Accessi</button>
     </div>
 
+    <button class="btn-full btn-primary" onclick="installPwaApp()" style="margin-bottom:12px;">Installa App Master su Desktop / Telefono</button>
+
     <div class="sec-card">
       <div class="sec-title">Aggiungi Nuova Centralina al Master</div>
       <div class="row"><span class="row-lbl">Nome Unita</span><input type="text" id="new_name" placeholder="Unita 02" style="width:135px"></div>
@@ -541,6 +523,15 @@ input[type=number],input[type=text],select{
           <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.49 0 0 0 .12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
         </button>
       </div>
+    </div>
+
+    <!-- ALLARME GROWBOX DISCONNESSA (DOPO LOGIN E SUL MONITOR) -->
+    <div class="alarm-banner hidden" id="disconnectAlarmBanner">
+      <div>
+        <div class="alarm-title">ALLARME: Growbox Disconnessa</div>
+        <div class="alarm-sub">Nessuna risposta dalla centralina &bull; Verifica alimentazione o Wi-Fi</div>
+      </div>
+      <span class="log-badge err">OFFLINE</span>
     </div>
 
     <!-- SOTTO-VISTA A: DASHBOARD PRINCIPALE -->
@@ -745,6 +736,7 @@ input[type=number],input[type=text],select{
         <button class="btn-full btn-primary" onclick="runSensorCheck()">Esegui Check Sensori Ora</button>
       </div>
 
+      <button class="btn-full btn-primary" onclick="installPwaApp()" id="installAppBtn">Installa App su Desktop / Telefono</button>
       <button class="btn-full" onclick="openSetupWizard()">Nuovo Setup</button>
       <button class="btn-full" onclick="switchSubView('advanced')">Impostazioni Avanzate &rarr;</button>
       <button class="btn-full" onclick="toggleSettings()">Torna al Sito Principale</button>
@@ -966,14 +958,33 @@ function hideLoader() {
   if(el) el.classList.add('hide');
 }
 
-// --- PARAMETRI URL, ERRORE URL SENZA CODICE E BLOCCO PIN CAMUFFATO ---
+// --- PARAMETRI URL, APP INSTALLATA (PWA), ERRORE URL SENZA CODICE E BLOCCO PIN ---
 const rawQuery = window.location.search || (window.location.hash.includes('=') ? '?' + window.location.hash.substring(1) : '');
 const urlParams = new URLSearchParams(rawQuery);
-const singleUnitId  = urlParams.get('unit');
-const singleUnitKey = urlParams.get('key');
-const isSingleUser  = !!(singleUnitId && singleUnitKey);
-const isMasterMode  = !isSingleUser && (true || window.location.pathname.includes('master') || urlParams.get('master') === '1');
-const isRemoteSite  = window.location.hostname.includes('github.io');
+const isStandalonePwa = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || (window.navigator.standalone === true);
+
+let singleUnitId  = urlParams.get('unit');
+let singleUnitKey = urlParams.get('key');
+
+if(singleUnitId && singleUnitKey){
+  try {
+    localStorage.setItem('sc_pwa_unit', singleUnitId);
+    localStorage.setItem('sc_pwa_key', singleUnitKey);
+    localStorage.setItem('sc_pwa_mode', 'unit');
+  } catch(e){}
+} else if(window.location.pathname.includes('master') || urlParams.get('master') === '1'){
+  try { localStorage.setItem('sc_pwa_mode', 'master'); } catch(e){}
+} else if(isStandalonePwa){
+  const savedMode = localStorage.getItem('sc_pwa_mode');
+  if(savedMode === 'unit'){
+    singleUnitId  = localStorage.getItem('sc_pwa_unit');
+    singleUnitKey = localStorage.getItem('sc_pwa_key');
+  }
+}
+
+const isSingleUser   = !!(singleUnitId && singleUnitKey);
+const isMasterMode   = !isSingleUser && (true || window.location.pathname.includes('master') || urlParams.get('master') === '1' || (isStandalonePwa && localStorage.getItem('sc_pwa_mode') === 'master'));
+const isRemoteSite   = window.location.hostname.includes('github.io');
 const isUnpairedRoot = isRemoteSite && !isSingleUser && !isMasterMode;
 
 let units = [
@@ -1119,13 +1130,57 @@ function checkLockoutState(){
       localStorage.setItem('sc_pin_fails', '0');
       if(msgEl){
         msgEl.style.color = "var(--muted)";
-        msgEl.textContent = "Inserisci il codice PIN per sbloccare il terminale";
+        msgEl.textContent = "Inserisci il codice PIN per accedere";
       }
     }
     return false;
   }
 }
 setInterval(checkLockoutState, 1000);
+
+// --- CONTROLLO CONTINUO ALLARME "GROWBOX DISCONNESSA" ---
+const bootTimestamp = Date.now();
+function checkGrowboxConnection(){
+  const u = units[activeIdx];
+  if(!u) return;
+  const now = Date.now();
+  const isAlive = !!(u.lastLive && (now - u.lastLive <= 10000));
+  const gracePeriod = (now - bootTimestamp < 4500);
+  u.online = isAlive;
+
+  const banner = document.getElementById('disconnectAlarmBanner');
+  const dot    = document.getElementById('sys_dot');
+  const modeTxt= document.getElementById('sys_mode_txt');
+
+  if(!isAlive && !gracePeriod){
+    if(banner) banner.classList.remove('hidden');
+    if(dot) dot.className = "status-dot off";
+    if(modeTxt) modeTxt.textContent = "Allarme: Growbox Disconnessa";
+  } else if(isAlive){
+    if(banner) banner.classList.add('hidden');
+    if(dot) dot.className = "status-dot";
+  }
+  renderMasterCards();
+}
+setInterval(checkGrowboxConnection, 2000);
+
+// --- INSTALLAZIONE APP SU DESKTOP / TELEFONO (PWA) ---
+let deferredPwaPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPwaPrompt = e;
+});
+if('serviceWorker' in navigator && window.location.protocol.startsWith('http')){
+  navigator.serviceWorker.register('sw.js').catch(()=>{});
+}
+function installPwaApp(){
+  if(deferredPwaPrompt){
+    deferredPwaPrompt.prompt();
+    deferredPwaPrompt.userChoice.then(() => { deferredPwaPrompt = null; });
+  } else {
+    alert("Per installare l'App sul Desktop o Telefono:\n\n\u2022 Su PC (Chrome/Edge): clicca l'icona 'Installa Smart Climate' a destra nella barra degli indirizzi.\n\u2022 Su iPhone (Safari): premi 'Condividi' in basso e scegli 'Aggiungi alla schermata Home'.\n\u2022 Su Android (Chrome): premi i 3 puntini in alto e scegli 'Installa app'.");
+  }
+}
 
 function submitPinUnlock(){
   if(checkLockoutState()) return;
@@ -1336,9 +1391,9 @@ function renderMasterCards(){
   box.innerHTML = units.map((u, idx) => {
     const d = u.data;
     const isClosed = !d || d.tenda === "Chiusa";
-    const tentBadge = d
+    const tentBadge = u.online && d
       ? '<span class="u-tent ' + (isClosed ? 'closed' : 'open') + '">Tenda ' + (isClosed ? 'Chiusa' : 'Aperta') + '</span>'
-      : '<span class="u-tent" style="background:#F1F5F9;color:#64748B;">In attesa...</span>';
+      : '<span class="u-tent open">Growbox Disconnessa</span>';
     const stName = d ? stageTitles[Math.min(2, Math.max(0, d.stage))] : '--';
     const dayTxt = d ? ('Giorno ' + d.day + '/' + d.total_days) : '--';
     const tempTxt = d ? (d.chioma_temp === 'Non collegato' ? 'Non coll.' : d.chioma_temp.replace(' C', ' \u00B0C')) : '--';
@@ -1757,7 +1812,7 @@ function startCloudWSS(){
       setTimeout(() => recordAccessAttempt("SENZA CODICE", "SITO BASE"), 600);
     }
   });
-  mqttClient.on('message', (topic, message) => {
+  mqttClient.on('message', (topic, message, pkt) => {
     const packet = message.toString();
     if(topic === AUDIT_TOPIC){
       try {
@@ -1776,7 +1831,13 @@ function startCloudWSS(){
         if(plain){
           try {
             u.data = JSON.parse(plain);
-            u.online = true;
+            const isRetained = !!(pkt && pkt.retain);
+            if(!isRetained){
+              u.online = true;
+              u.lastLive = Date.now();
+              const banner = document.getElementById('disconnectAlarmBanner');
+              if(banner && idx === activeIdx) banner.classList.add('hidden');
+            }
             if(u.data.box_name) u.name = u.data.box_name;
             renderMasterCards();
             if(idx === activeIdx && pinUnlocked) renderUnitData(u.data);
@@ -1802,6 +1863,9 @@ async function pullLocalFallback(){
     u0.name = d.box_name || u0.name;
     u0.data = d;
     u0.online = true;
+    u0.lastLive = Date.now();
+    const banner = document.getElementById('disconnectAlarmBanner');
+    if(banner) banner.classList.add('hidden');
     if(d.u_pin) userPinCode = d.u_pin;
     if(d.m_pin) masterPinCode = d.m_pin;
     if(d.max_try) maxPinTries = d.max_try;
@@ -1832,7 +1896,7 @@ if(isUnpairedRoot){
     else document.getElementById('unitMainScreen').classList.remove('hidden');
   } else {
     pinUnlocked = false;
-    document.getElementById('pinTargetBadge').textContent = isMasterMode ? "Controllo Centrale" : ("Zona " + targetLbl);
+    document.getElementById('pinTargetBadge').textContent = isMasterMode ? "Accesso Master" : ("Accesso " + targetLbl);
     document.getElementById('pinLockScreen').classList.remove('hidden');
     document.getElementById('masterListScreen').classList.add('hidden');
     document.getElementById('unitMainScreen').classList.add('hidden');
